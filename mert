@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#101816" />
+    <meta name="description" content="A hand tracked WebXR architectural walkthrough for Meta Quest 3 and desktop browsers." />
+    <title>ScaleWalk — WebXR Hand Navigation</title>
+    <link rel="stylesheet" href="./css/style.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="./" aria-label="ScaleWalk home"><span class="brand-mark">S</span><span>ScaleWalk</span></a>
+        <span class="topbar-note">WEBXR · ARCHITECTURE WALKTHROUGH</span>
+      </header>
+      <section class="stage" aria-label="3D architectural walkthrough">
+        <div id="viewport" class="viewport"></div>
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="live-dot"></span> INTERACTIVE SPATIAL STUDY</p>
+          <h1>Step inside<br /><em>the model.</em></h1>
+          <p class="intro">Explore a full-scale architectural space with natural hand gestures, on Quest 3 or at your desk.</p>
+          <div class="actions">
+            <button id="enter-vr" class="button button-primary" type="button"><span class="vr-icon">◉</span> Enter VR</button>
+            <button id="start-camera" class="button button-secondary" type="button">Start Camera <span>↗</span></button>
+            <button id="stop-camera" class="button button-quiet" type="button" disabled>Stop camera</button>
+          </div>
+          <div class="gesture-hint"><span class="hand-symbol">✳</span><span><b>Pinch to move</b><small>Index: forward &nbsp;·&nbsp; Pinky / ring: turn</small></span></div>
+        </div>
+        <div class="scene-caption"><span class="caption-line"></span><span>01 / COURTYARD STUDY</span><span class="caption-dim">1:70 Simport { normalizeHand } from './gestures.js';
+
+const VISION_VERSION='0.10.18';
+const MODEL_URL='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+export class DesktopHands {
+  constructor({video,canvas,onHands,onStatus,onMessage}){this.video=video;this.canvas=canvas;this.ctx=canvas.getContext('2d');this.onHands=onHands;this.onStatus=onStatus;this.onMessage=onMessage;this.stream=null;this.landmarker=null;this.active=false;this.lastVideoTime=-1;}
+  async start(){
+    if(!navigator.mediaDevices?.getUserMedia){this.onMessage('Camera access requires HTTPS (or localhost) and a browser with webcam support.');return false;}
+    try {
+      this.onStatus('Requesting camera');
+      this.stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:960},height:{ideal:720}}});
+      this.video.srcObject=this.stream; await this.video.play();
+      this.onStatus('Loading hand model');
+      const vision=await import(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VISION_VERSION}/+esm`);
+      const files=await vision.FilesetResolver.forVisionTasks(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VISION_VERSION}/wasm`);
+      const options={baseOptions:{modelAssetPath:MODEL_URL,delegate:'GPU'},runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:.55,minHandPresenceConfidence:.5,minTrackingConfidence:.5};
+      try { this.landmarker=await vision.HandLandmarker.createFromOptions(files,options); }
+      catch { options.baseOptions.delegate='CPU'; this.landmarker=await vision.HandLandmarker.createFromOptions(files,options); }
+      this.active=true; this.onStatus('Camera tracking'); return true;
+    }catch(error){this.stop();this.onStatus('Camera unavailable');this.onMessage(error?.name==='NotAllowedError'?'Camera permission was denied. Allow camera access in your browser settings, then try again.':`Could not start hand tracking: ${error?.message||'camera or model unavailable.'}`);return false;}
+  }
+  update(){
+    if(!this.active||!this.landmarker||this.video.readyState<2||this.video.currentTime===this.lastVideoTime)return;
+    this.lastVideoTime=this.video.currentTime;
+    try{
+      const result=this.landmarker.detectForVideo(this.video,performance.now());this.draw(result.landmarks||[]);
+      const hands=(result.landmarks||[]).map((lm,i)=>{
+        const xyz=lm.map(p=>({x:p.x,y:-p.y,z:p.z}));
+        const points={wrist:xyz[0],thumbTip:xyz[4],indexTip:xyz[8],ringTip:xyz[16],pinkyTip:xyz[20],indexMcp:xyz[5],middleMcp:xyz[9],pinkyMcp:xyz[17]};
+        const handed=result.handedness?.[i]?.[0]?.categoryName||`Hand ${i+1}`;
+        return normalizeHand({id:`desktop-${handed}`,label:handed,points});
+      }).filter(Boolean);
+      this.onHands(hands);
+    }catch(error){this.onStatus('Tracking error');this.onMessage(`Hand tracking paused: ${error.message}`);this.stop();}
+  }// Shared, unitless gesture engine. Each hand supplies fingertip distances normalized by palm size.
+export const PINCH = Object.freeze({ press: 0.34, release: 0.48 });
+
+export function createGestureEngine() {
+  const previous = new Map();
+  return {
+    update(hands) {
+      const present = new Set(hands.map(hand => hand.id));
+      for (const id of previous.keys()) if (!present.has(id)) previous.delete(id);
+      const interpreted = hands.map(hand => {
+        const old = previous.get(hand.id) || { walk: false, right: false, left: false };
+        const pinch = (key, distance) => old[key] ? distance < PINCH.release : distance < PINCH.press;
+        const current = {
+          walk: pinch('walk', hand.indexDistance),
+          right: pinch('right', hand.pinkyDistance),
+          left: pinch('left', hand.ringDistance)
+        };
+        previous.set(hand.id, current);
+        return { ...hand, gesture: current };
+      });
+
+      // Turns take priority over walking, and the first matching tracked hand wins.
+      // If both turn gestures (or opposite hands) conflict, stop instead of guessing.
+      const turns = interpreted.flatMap(hand => [
+        hand.gesture.right && { hand, name: 'right', direction: 1 },
+        hand.gesture.left && { hand, name: 'left', direction: -1 }
+      ].filter(Boolean));
+      const hasConflict = turns.some((turn, i) => turns.slice(i + 1).some(other => turn.direction !== other.direction));
+      if (hasConflict) return { action: 'idle', activeHand: '—', speed: 0, turnSpeed: 0, hands: interpreted };
+      if (turns.length) {
+        const turn = turns[0];
+        return { action: turn.name, activeHand: turn.hand.label, speed: 0, turnSpeed: turn.direction * 0.85, hands: interpreted };
+      }
+      const walkers = interpreted.filter(hand => hand.gesture.walk);
+      if (walkers.length) return { action: 'walk', activeHand: walkers.map(h => h.label).join(' + '), speed: 1.15, turnSpeed: 0, hands: interpreted };
+      return { action: 'idle', activeHand: interpreted.length ? interpreted.map(h => h.label).join(' + ') : '—', speed: 0, turnSpeed: 0, hands: interpreted };
+    },
+    reset() { previous.clear(); }
+  };
+}
+
+// Adapt raw 3D landmark points from either WebXR joints or MediaPipe to common normalized data.
+export function normalizeHand({ id, label, points }) {
+  const p = points;
+  if (!p?.wrist || !p?.indexMcp || !p?.middleMcp || !p?.thumbTip || !p?.indexTip || !p?.ringTip || !p?.pinkyTip) return null;
+  const palm = distance(p.wrist, p.middleMcp) * 0.65 + distance(p.indexMcp, p.pinkyMcp || p.middleMcp) * 0.35;
+  if (!Number.isFinite(palm) || palm < 1e-5) return null;
+  return {
+    id, label,
+    indexDistance: distance(p.thumbTip, p.indexTip) / palm,
+    ringDistance: distance(p.thumbTip, p.ringTip) / palm,
+    pinkyDistance: distance(p.thumbTip, p.pinkyTip) / palm
+  };
+}
+
+function distance(a, b) { return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z); }
+
+  draw(all){const c=this.canvas,ctx=this.ctx,w=this.video.videoWidth,h=this.video.videoHeight;if(!w||!h)return;if(c.width!==w||c.height!==h){c.width=w;c.height=h;}ctx.clearRect(0,0,w,h);ctx.lineWidth=Math.max(2,w/400);ctx.strokeStyle='#b9e27d';ctx.fillStyle='#edffda';const edges=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];for(const lm of all){for(const [a,b]of edges){ctx.beginPath();ctx.moveTo(lm[a].x*w,lm[a].y*h);ctx.lineTo(lm[b].x*w,lm[b].y*h);ctx.stroke();}for(const p of lm){ctx.beginPath();ctx.arc(p.x*w,p.y*h,Math.max(3,w/180),0,Math.PI*2);ctx.fill();}}}
+  stop(){this.active=false;this.onHands([]);if(this.stream){for(const track of this.stream.getTracks())track.stop();this.stream=null;}this.video.srcObject=null;this.landmarker?.close();this.landmarker=null;this.ctx.clearRect(0,0,this.canvas.width,this.canvas.height);this.onStatus('Waiting for input');}
+}
+OURCE MODEL · 1:1 WALKTHROUGH</span></div>
+        <div id="desktop-video-wrap" class="video-wrap" hidden><video id="camera-video" playsinline muted></video><canvas id="landmark-canvas"></canvas><span class="video-label">LIVE HAND TRACKING</span></div>
+        <div id="vr-hud" class="vr-hud" aria-hidden="true"><span class="hud-dot"></span><span id="vr-hud-text">READY</span></div>
+        <div id="toast" class="toast" role="status" aria-live="polite"></div>
+      </section>
+      <section class="bottom-bar">
+        <div class="status-heading"><span class="status-mark">+</span><span>SESSION STATUS</span></div>import { normalizeHand } from './gestures.js';
+
+const JOINTS = Object.freeze({
+  wrist: 'wrist', thumbTip: 'thumb-tip', indexTip: 'index-finger-tip',
+  ringTip: 'ring-finger-tip', pinkyTip: 'pinky-finger-tip',
+  indexMcp: 'index-finger-metacarpal', middleMcp: 'middle-finger-metacarpal',
+  pinkyMcp: 'pinky-finger-metacarpal'
+});
+
+// Convert each tracked XRHand's world-space joint positions to the shared unitless input format.
+export function readXRHands(renderer, frame) {
+  const session=renderer.xr.getSession(), reference=renderer.xr.getReferenceSpace();
+  if(!session||!reference||!frame)return [];
+  const output=[];
+  for(const [i,source] of session.inputSources.entries()){
+    if(!source.hand)continue;
+    const points={};
+    for(const [key,jointName] of Object.entries(JOINTS)){
+      const joint=source.hand.get(jointName);if(!joint)continue;
+      const pose=frame.getJointPose(joint,reference);if(pose)points[key]=pose.transform.position;
+    }
+    const label=source.handedness&&source.handedness!=='none'?source.handedness:`Hand ${i+1}`;
+    const hand=normalizeHand({id:`xr-${label}-${i}`,label,points});if(hand)output.push(hand);# ScaleWalk — WebXR hand navigation
+
+Static WebXR architectural walkthrough for Meta Quest 3 and desktop browsers. The project uses Three.js, Quest's native WebXR hand joints, and MediaPipe Hand Landmarker on desktop. It has no backend and no build step.
+
+## Run it
+
+The page must be served from HTTPS for WebXR and camera access. GitHub Pages provides HTTPS automatically.
+
+1. Push this folder to a GitHub repository.
+2. In **Settings → Pages**, publish the `main` branch (repository root), or publish the folder containing `index.html`.
+3. Open the published URL in a current Quest 3 Browser or desktop browser.
+4. On Quest, allow immersive VR and hand tracking, then select **Enter VR**. In Quest settings, enable hand tracking. No controllers are needed for locomotion.
+5. On desktop, select **Start Camera** and grant camera permission. Webcam permission is only requested after that explicit click. Drag in the scene to look around; stop the camera with **Stop camera**.
+
+GitHub Pages project paths are supported: local styles and modules use `./` relative URLs, and all third-party libraries are pinned to fixed CDN versions. The MediaPipe model is fetched from Google's public model storage at first camera start. An internet connection is needed for the CDN libraries and model.
+
+## Gestures
+
+The same `gestures.js` engine receives normalized fingertip distances from both tracking adapters. Distances are divided by a palm-size estimate, so the thresholds adapt to hand size. A pinch engages below `0.34` palm widths and releases above `0.48` (hysteresis).
+
+| Gesture | Action |
+| --- | --- |
+| Thumb + index pinch | Walk forward in the horizontal head/view direction |
+| Thumb + pinky pinch | Turn right |
+| Thumb + ring pinch | Turn left |
+| No pinch / no tracked hand | Stop |
+
+Turning takes priority over walking. Conflicting left and right turns cancel to idle, and losing the hands clears the intent immediately. Motion is applied using elapsed frame time. Quest reads `wrist`, metacarpal, and fingertip `XRHand` joint poses on each XR frame; desktop reads up to two MediaPipe landmark sets and draws them over the webcam preview.
+
+## Scale and tracking transform
+
+Scene coordinates are virtual metres (`1 scene unit = 1 m`). The reference architectural model is authored at `1:70`, so geometry is converted to a full-size walkthrough with `70` world units per source model unit:
+
+```text
+model scale ratio             = 1 / 70
+source model → walkthrough    = 1 / (1 / 70) = 70
+reference person height       = 1.70 m
+reference eye height          = 1.60 m
+eye height at miniature scale = 1.60 / 70 ≈ 0.02286 m
+```
+
+The `0.02286 m` figure describes an eye point inside a miniature display model. This experience instead converts that model to full-scale walkthrough dimensions, so a person-sized user can move through its rooms. The XR camera and joint poses stay in the WebXR reference space in real metres: head translation is never multiplied by `1/70`, and the tracked eye height is not forced to an artificial value. The desktop preview starts at the 1.60 m reference eye height. This keeps physical head translation/rotation and metre-based locomotion consistent with the full-size converted geometry.
+
+For a model exported with real-world dimensions, load it with `sourceScale: 1` instead. `js/model-loader.js` provides a modular GLB/GLTF loader and defaults to the `1:70` to `1:1` conversion. Paths can be made repository-subpath safe from a module with `new URL('../assets/models/your-model.glb', import.meta.url).href`.
+
+## Files
+
+```text
+index.html
+css/style.css
+js/main.js
+js/xr-manager.js
+js/hand-tracking.js
+js/gestures.js
+js/locomotion.js
+js/desktop-hands.js
+js/model-loader.js
+js/scene.js
+assets/models/
+```
+
+The native WebXR joint adapter is in `hand-tracking.js`; desktop tracking is in `desktop-hands.js`. Both feed the shared `normalizeHand` / gesture engine in `gestures.js`, so there is a single copy of the gesture rules.
+
+## Browser and device notes
+
+- Use the Quest Browser on Quest 3 and a WebXR-capable desktop browser for immersive VR. Immersive VR requires HTTPS.
+- `hand-tracking` and `local-floor` are requested as optional session features. The app falls back from `local-floor` to `local` if needed and reports when hand tracking is unavailable.
+- If the browser does not grant native hand tracking, confirm hand tracking is enabled in Quest settings and retry the session.
+- The desktop webcam path requires permission and a secure context (`https://` or `localhost`). If GPU inference cannot initialize, it retries using the CPU delegate.
+- Browser/device testing must be done on the target Quest 3; desktop preview alone cannot verify Quest runtime support.
+
+## Gesture unit tests
+
+The optional unit tests use Node's built-in test runner; they are not part of the deployed page and require no install/build step. Run `node --test` from this folder.
+
+  }
+  return output;
+}
+
+        <div class="status-grid">
+          <div class="status-item"><span>XR SESSION</span><b id="xr-status">Desktop preview</b></div>
+          <div class="status-item"><span>HAND TRACKING</span><b id="tracking-status">Waiting for input</b></div>
+          <div class="status-item"><span>ACTIVE HAND / GESTURE</span><b id="gesture-status">—</b></div>
+          <div class="status-item"><span>MOVE / TURN</span><b id="motion-status">0.00 m/s · 0°/s</b></div>
+          <div class="status-item"><span>WORLD SCALE / FPS</span><b id="scale-status">1:70 → 1:1 · — FPS</b></div>
+        </div>
+        <button id="reset-position" class="reset-button" type="button"><span>↺</span> Reset position</button>
+      </section>
+      <footer class="footer"><span>DESIGNED FOR NATURAL SPATIAL MOVEMENT</span><span>NO CONTROLLERS REQUIRED IN VR</span><a href="./README.md">SETUP & SCALE NOTES ↗</a></footer>
+    </main>
+    <script type="module" src="./js/main.js"></script>
+  </body>
+</html>
